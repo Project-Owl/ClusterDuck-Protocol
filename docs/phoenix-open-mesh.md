@@ -73,9 +73,8 @@ bytes, and a six-peer ceiling. Zero peers is an explicit empty array. Storage
 retains at most 32 direct peers and 64 route destinations; direct-peer capacity
 evictions are counted separately. All expiry comparisons tolerate timer rollover.
 
-A first signal snapshot is attempted with the first five-minute diagnostic page,
-then the original 195-minute signal timer remains active. This adds one topology
-packet per boot to permit a short installation preflight. The existing DMS
+A first signal snapshot is attempted with the first 30-minute diagnostic page.
+Regular signal snapshots run every 75 minutes. The existing DMS
 formatter maps every array entry, but its formatted signal display/CSV omits the
 new metadata. Raw MQTT payloads and serial diagnostic page 3 preserve completeness evidence;
 the displayed neighbour array still needs an actual three-peer cloud check.
@@ -98,8 +97,8 @@ Every five minutes the node enqueues one flat status message, for example:
 | `txFailed` / `txTimeouts` | Failed radio starts and physical transmission timeouts. Normal busy waits are excluded. |
 | `queueDrops` | Sum of RX, application-TX and control-TX rejected enqueues. The sum uses 64 bits so adding the three 32-bit counters cannot overflow. |
 
-The original 132-minute health timer emits the same summary. The five-minute
-cadence, routing behavior, packet header and 228-byte data limit are unchanged.
+A single 30-minute timer publishes the health summary. Routing continues to use
+its own keepalive timer. The packet header and data limit are unchanged.
 The summary contains no positional arrays. Radio counters reset at boot and
 wrap modulo 2^32; each individual queue-rejection counter also wraps modulo
 2^32 before aggregation. Payload size is checked before enqueueing.
@@ -113,8 +112,8 @@ updating this source branch does not update devices pinned to an older commit.
 ## Detailed serial diagnostics v2
 
 Full diagnostic counters remain available through `routingDiagnostics(page)`.
-At each five-minute heartbeat, one v2 page is logged locally as
-`[CDP_DIAG] health_detail={...}`; four successful heartbeats form a 20-minute
+At each 30-minute heartbeat, one v2 page is logged locally as
+`[CDP_DIAG] health_detail={...}`. Four successful heartbeats form a two-hour
 rotation. These pages are no longer automatically transmitted over the radio.
 Headless/cloud-only deployments therefore receive the simple summary; detailed
 queue, routing, duplicate and signal-snapshot inspection requires serial capture

@@ -103,10 +103,10 @@ class Duck {
       if (err != DUCK_ERR_NONE) {
         logerr_ln("ERROR setupWithDefaults rc = %d",err); 
       } else{
-        duckTimer.every(HEALTH_INTERVAL, sendHealth, this);
+        duckTimer.every(CDPCFG_DIAGNOSTIC_INTERVAL_MS,
+                        getType() == DuckType::DETECTOR ? sendHealth : sendRoutingDiagnostics, this);
         duckTimer.every(SIGNAL_INTERVAL, sendSignalData, this);
         duckTimer.every(CDPCFG_ROUTE_KEEPALIVE_MS, sendRouteKeepalive, this);
-        duckTimer.every(CDPCFG_DIAGNOSTIC_INTERVAL_MS, sendRoutingDiagnostics, this);
         meshReady = true;
         setupAt = millis();
         bootEpoch = esp_random();
@@ -648,7 +648,7 @@ class Duck {
         duck->diagnosticPage = (duck->diagnosticPage + 1) % 4;
       }
       // One early topology snapshot makes a new installation observable without
-      // waiting for the normal 195-minute signal-health timer.
+      // waiting for the regular signal-health timer.
       if (!duck->initialSignalSent && duck->getType() != DuckType::PAPA && duck->getType() != DuckType::DETECTOR)
         sendSignalData(duck);
       return true;
@@ -740,8 +740,7 @@ class Duck {
     }
 
     //Telemetry
-    const int HEALTH_INTERVAL = (1000 * 60 * 60 * 2) + (1000 * 60 * 12) ; //2 Hours 12 Minutes
-    const int SIGNAL_INTERVAL = (1000 * 60 * 60 * 3) + (1000 * 60 * 15); //3 hours 15 minutes
+    static constexpr uint32_t SIGNAL_INTERVAL = 75UL * 60UL * 1000UL;
     uint32_t counter = 1;
     Timer<10> duckTimer;
 

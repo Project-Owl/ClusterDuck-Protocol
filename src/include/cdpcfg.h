@@ -58,7 +58,7 @@
 #define CDPCFG_MAX_DIRECT_NEIGHBORS 32
 #define CDPCFG_MAX_ROUTE_DESTINATIONS 64
 #ifndef CDPCFG_DIAGNOSTIC_INTERVAL_MS
-#define CDPCFG_DIAGNOSTIC_INTERVAL_MS (5UL * 60UL * 1000UL)
+#define CDPCFG_DIAGNOSTIC_INTERVAL_MS (30UL * 60UL * 1000UL)
 #endif
 
 // How long a routing table entry stays valid without being refreshed.
