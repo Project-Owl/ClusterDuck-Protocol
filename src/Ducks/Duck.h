@@ -103,9 +103,12 @@ class Duck {
       if (err != DUCK_ERR_NONE) {
         logerr_ln("ERROR setupWithDefaults rc = %d",err); 
       } else{
-        duckTimer.every(CDPCFG_DIAGNOSTIC_INTERVAL_MS,
-                        getType() == DuckType::DETECTOR ? sendHealth : sendRoutingDiagnostics, this);
-        duckTimer.every(SIGNAL_INTERVAL, sendSignalData, this);
+        const uint32_t telemetryOffset = telemetryOffsetMs();
+        duckTimer.in(CDPCFG_DIAGNOSTIC_INTERVAL_MS + telemetryOffset, startHealthReports, this);
+        if (getType() != DuckType::PAPA && getType() != DuckType::DETECTOR) {
+          duckTimer.in(SIGNAL_INTERVAL + TELEMETRY_OFFSET_WINDOW_MS + telemetryOffset,
+                       startSignalReports, this);
+        }
         duckTimer.every(CDPCFG_ROUTE_KEEPALIVE_MS, sendRouteKeepalive, this);
         meshReady = true;
         setupAt = millis();
@@ -637,6 +640,36 @@ class Duck {
       }
     }
 
+    uint32_t telemetryOffsetMs() const {
+      uint32_t hash = 2166136261U;
+      for (uint8_t byte : duid) {
+        hash ^= byte;
+        hash *= 16777619U;
+      }
+      return (hash ^ (hash >> 16)) % TELEMETRY_OFFSET_WINDOW_MS;
+    }
+
+    static bool startHealthReports(void* p) {
+      Duck* duck = static_cast<Duck*>(p);
+      const auto send = duck->getType() == DuckType::DETECTOR ? sendHealth : sendRoutingDiagnostics;
+      duck->duckTimer.every(CDPCFG_DIAGNOSTIC_INTERVAL_MS, send, p);
+      send(p);
+      return false;
+    }
+
+    static bool startSignalReports(void* p) {
+      Duck* duck = static_cast<Duck*>(p);
+      duck->duckTimer.every(SIGNAL_INTERVAL, sendSignalData, p);
+      sendSignalData(p);
+      return false;
+    }
+
+    static bool sendInitialSignal(void* p) {
+      Duck* duck = static_cast<Duck*>(p);
+      if (!duck->initialSignalSent) sendSignalData(p);
+      return false;
+    }
+
     static bool sendRoutingDiagnostics(void* p) {
       Duck* duck = static_cast<Duck*>(p);
       if (duck->getType() == DuckType::DETECTOR) return false;
@@ -647,10 +680,10 @@ class Duck {
         ++duck->counter;
         duck->diagnosticPage = (duck->diagnosticPage + 1) % 4;
       }
-      // One early topology snapshot makes a new installation observable without
-      // waiting for the regular signal-health timer.
-      if (!duck->initialSignalSent && duck->getType() != DuckType::PAPA && duck->getType() != DuckType::DETECTOR)
-        sendSignalData(duck);
+      // Retry the early topology snapshot until a report with route data is
+      // enqueued. Use the signal phase so it does not coincide with health.
+      if (!duck->initialSignalSent && duck->getType() != DuckType::PAPA)
+        duck->duckTimer.in(TELEMETRY_OFFSET_WINDOW_MS, sendInitialSignal, duck);
       return true;
     }
 
@@ -740,6 +773,7 @@ class Duck {
     }
 
     //Telemetry
+    static constexpr uint32_t TELEMETRY_OFFSET_WINDOW_MS = 15000UL;
     static constexpr uint32_t SIGNAL_INTERVAL = 75UL * 60UL * 1000UL;
     uint32_t counter = 1;
     Timer<10> duckTimer;

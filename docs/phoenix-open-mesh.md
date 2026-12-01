@@ -73,15 +73,16 @@ bytes, and a six-peer ceiling. Zero peers is an explicit empty array. Storage
 retains at most 32 direct peers and 64 route destinations; direct-peer capacity
 evictions are counted separately. All expiry comparisons tolerate timer rollover.
 
-A first signal snapshot is attempted with the first 30-minute diagnostic page.
-Regular signal snapshots run every 75 minutes. The existing DMS
+Health reports start after 30 minutes plus a stable device ID offset of 0–15 seconds.
+The first signal snapshot is attempted 15 seconds after the first health report.
+Regular signal snapshots run every 75 minutes, with a matching 15–30 second phase after boot. The existing DMS
 formatter maps every array entry, but its formatted signal display/CSV omits the
 new metadata. Raw MQTT payloads and serial diagnostic page 3 preserve completeness evidence;
 the displayed neighbour array still needs an actual three-peer cloud check.
 
 ## Simple radio health v4
 
-Every five minutes the node enqueues one flat status message, for example:
+Every 30 minutes the node enqueues one flat status message, for example:
 
 ```json
 {"c":"12","fm":"291340","boot":2488545892,"uptimeS":3604,"neighbors":3,"txStarted":79,"txDone":79,"txFailed":0,"txTimeouts":0,"queueDrops":0,"v":4}
