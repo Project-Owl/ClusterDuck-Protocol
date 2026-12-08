@@ -21,6 +21,7 @@
 #include <ESP32Time.h>
 #include <esp_system.h>
 #include <algorithm>
+#include <array>
 
 //templated class to require some radio capability
 template <typename WifiCapability = DuckWifiNone, typename RadioType = DuckLoRa>
@@ -64,6 +65,13 @@ class Duck {
         }
       }
       duckTimer.tick();
+    }
+
+    // Call run() while waiting, with a deadline, before entering deep sleep.
+    // The radio may receive a new packet after this snapshot.
+    bool txIdle() const {
+      return rxQueue.size() == 0 && txQueue.size() == 0 && reqQueue.size() == 0 &&
+             !duckRadio.isBusy();
     }
 
     int setupWithDefaults() {
@@ -117,6 +125,9 @@ class Duck {
         initialDiscoveryPending = getType() != DuckType::PAPA && getType() != DuckType::DETECTOR;
         router.setNetworkState(NetworkState::PUBLIC);
         loginfo_ln("[ROUTE] open mesh ready; protocol=2 epoch=%lu", (unsigned long)bootEpoch);
+        loginfo_ln("[CDP_DIAG] data TX slots=%u reserve=%u attemptMs=%lu",
+          unsigned(CDPCFG_MAX_QUEUE_SIZE), unsigned(CDPCFG_PRIORITY_TX_RESERVE),
+          (unsigned long)CDPCFG_MAX_PACKET_SEND_RATE);
       }
       return err;
     }
@@ -145,7 +156,7 @@ class Duck {
       if (!meshReady) return DUCK_ERR_NOT_SUPPORTED;
       CdpPacket packet(targetDevice, topic, std::vector<uint8_t>(data, data + length), duid, getType());
       router.getFilter().assignUniqueMessageId(packet);
-      if (!txQueue.enqueue(packet)) return DUCK_ERR_QUEUE_FULL;
+      if (!enqueueData(packet, false)) return DUCK_ERR_QUEUE_FULL;
       ++appAccepted;
       loginfo_ln("[CDP_DIAG] ACCEPT src=%s mid=%s topic=%u bytes=%u stage=queued",
         duckutils::duidToString(duid).c_str(), duckutils::arrayToHexString(packet.muid).c_str(),
@@ -208,6 +219,14 @@ class Duck {
       return result;
     }
 
+    struct TxQueueDrops {
+      uint32_t local = 0;
+      uint32_t relay = 0;
+    };
+
+    // Data admission failures, counted separately from radio TX outcomes.
+    TxQueueDrops txQueueDrops(uint8_t topic) const { return dataDropsByTopic[topic]; }
+
     // Versioned, independently bounded health pages. All counters reset at boot;
     // b identifies that epoch, u is uptime in seconds. null means unavailable.
     // Detailed pages remain available locally; ordinary radio health uses v4.
@@ -255,6 +274,16 @@ class Duck {
           signal.add(uint32_t(millis() - (*router.signalSnapshot)[2]) / 1000);
         } else doc["sg"] = nullptr;
         doc["ne"] = router.neighborEvictions;
+      } else if (page == 4) {
+        auto drops = doc["drops"].to<JsonArray>();
+        for (auto topic : {topics::birddetection, topics::acousticmetric,
+                           topics::teensyhealth, topics::sleepstatus}) {
+          const auto counts = txQueueDrops(topic);
+          auto entry = drops.add<JsonArray>();
+          entry.add(uint8_t(topic));
+          entry.add(counts.local);
+          entry.add(counts.relay);
+        }
       }
       std::string result;
       serializeJson(doc, result);
@@ -322,7 +351,7 @@ class Duck {
       }
       CdpPacket relay = packet;
       ++relay.hopCount;
-      if (!txQueue.enqueue(relay)) return DUCK_ERR_QUEUE_FULL;
+      if (!enqueueData(relay, true)) return DUCK_ERR_QUEUE_FULL;
       router.getFilter().bloom_add(packet.muid.data(), MUID_LENGTH);
       ++dataForwarded;
       return DUCK_ERR_NONE;
@@ -579,7 +608,8 @@ class Duck {
     Duck(Duck const&) = delete;
     Duck& operator=(Duck const&) = delete;
     SizedQueue rxQueue;
-    SizedQueue txQueue;
+    SizedQueue txQueue{CDPCFG_MAX_QUEUE_SIZE, CDPCFG_PRIORITY_TX_RESERVE};
+    std::array<TxQueueDrops, 256> dataDropsByTopic{};
     SizedQueue reqQueue;
 
     bool meshReady = false, initialDiscoveryPending = false, hasRequestedRoute = false;
@@ -610,6 +640,22 @@ class Duck {
     void rememberControl(const CdpPacket& packet) {
       controlHistory[historyIndex] = {packet.sduid, packet.muid, packet.topic, uint32_t(millis()), true};
       historyIndex = (historyIndex + 1) % controlHistory.size();
+    }
+
+    bool enqueueData(const CdpPacket& packet, bool relayed) {
+      const auto topic = packet.topic;
+      const bool priority = topic == topics::acousticmetric || topic == topics::teensyhealth ||
+                            topic == topics::sleepstatus;
+      if (txQueue.enqueue(packet, priority)) return true;
+
+      auto& drops = dataDropsByTopic[topic];
+      auto& count = relayed ? drops.relay : drops.local;
+      ++count;
+      loginfo_ln("[CDP_DIAG] DROP src=%s mid=%s topic=%u relay=%u count=%lu stage=queue",
+        duckutils::duidToString(packet.sduid).c_str(),
+        duckutils::arrayToHexString(packet.muid).c_str(), unsigned(topic), unsigned(relayed),
+        (unsigned long)count);
+      return false;
     }
 
     int enqueueControl(CdpPacket& packet, bool forwarded) {
@@ -678,7 +724,7 @@ class Duck {
       const std::string message = duck->healthMessage();
       if (duck->reportHealth(message) == DUCK_ERR_NONE) {
         ++duck->counter;
-        duck->diagnosticPage = (duck->diagnosticPage + 1) % 4;
+        duck->diagnosticPage = (duck->diagnosticPage + 1) % 5;
       }
       // Retry the early topology snapshot until a report with route data is
       // enqueued. Use the signal phase so it does not coincide with health.
@@ -799,7 +845,7 @@ class Duck {
       router.getFilter().assignUniqueMessageId(packet);
       if (topic == reservedTopic::rreq || topic == reservedTopic::rrep)
         return enqueueControl(packet, false);
-      return txQueue.enqueue(packet) ? DUCK_ERR_NONE : DUCK_ERR_QUEUE_FULL;
+      return enqueueData(packet, false) ? DUCK_ERR_NONE : DUCK_ERR_QUEUE_FULL;
     }
 
     /**
