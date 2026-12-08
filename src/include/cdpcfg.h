@@ -50,9 +50,22 @@
 /// Serial Console Baud Rate
 #define CDPCFG_SERIAL_BAUD 115200
 
-//Max TX and RX packet queue size
+// Packet capacity per queue and minimum spacing between TX attempts (ms).
+#ifndef CDPCFG_MAX_QUEUE_SIZE
 #define CDPCFG_MAX_QUEUE_SIZE 10
+#endif
+#ifndef CDPCFG_MAX_PACKET_SEND_RATE
 #define CDPCFG_MAX_PACKET_SEND_RATE 3000
+#endif
+
+// Reserve this many data TX slots for Phoenix acoustic, Teensy health, and
+// sleep status packets. Set to 2 in a Phoenix profile to enable priority.
+#ifndef CDPCFG_PRIORITY_TX_RESERVE
+#define CDPCFG_PRIORITY_TX_RESERVE 0
+#endif
+#if CDPCFG_MAX_QUEUE_SIZE < 1 || CDPCFG_PRIORITY_TX_RESERVE < 0 || CDPCFG_PRIORITY_TX_RESERVE >= CDPCFG_MAX_QUEUE_SIZE
+#error "CDP priority reserve must be smaller than the positive queue capacity"
+#endif
 
 // Bounded RAM for directly observed peers and destination alternatives.
 #define CDPCFG_MAX_DIRECT_NEIGHBORS 32
