@@ -98,7 +98,8 @@ Every 30 minutes the node enqueues one flat status message, for example:
 | `txFailed` / `txTimeouts` | Failed radio starts and physical transmission timeouts. Normal busy waits are excluded. |
 | `queueDrops` | Sum of RX, application-TX and control-TX rejected enqueues. The sum uses 64 bits so adding the three 32-bit counters cannot overflow. |
 
-A single 30-minute timer publishes the health summary. Routing continues to use
+The configured health timer publishes the summary (30 minutes by default,
+four hours on Phoenix ML and repeater profiles). Routing continues to use
 its own keepalive timer. The packet header and data limit are unchanged.
 The summary contains no positional arrays. Radio counters reset at boot and
 wrap modulo 2^32; each individual queue-rejection counter also wraps modulo
@@ -113,9 +114,11 @@ updating this source branch does not update devices pinned to an older commit.
 ## Detailed serial diagnostics v2
 
 Full diagnostic counters remain available through `routingDiagnostics(page)`.
-At each 30-minute heartbeat, one v2 page is logged locally as
-`[CDP_DIAG] health_detail={...}`. Four successful heartbeats form a two-hour
-rotation. These pages are no longer automatically transmitted over the radio.
+Each health tick logs one rotating page (0–3) and all three topic drop pages
+(4–6) locally as `[CDP_DIAG] health_detail={...}`. A successful health
+enqueue advances the rotation. Logging the drop pages every time makes them
+available before daily sleep even with a four-hour interval. The radio still
+carries only the v4 summary.
 Headless/cloud-only deployments therefore receive the simple summary; detailed
 queue, routing, duplicate and signal-snapshot inspection requires serial capture
 or an explicit application call to `routingDiagnostics(page)`.
@@ -131,6 +134,20 @@ wraps after approximately 49.7 days). Compare by node + epoch, never across boot
 | 1 | Arrays `q` current queue depths, `h` high-water marks, `d` rejected enqueues, each ordered RX / application-TX / control-TX. Full queues reject the newest item. |
 | 2 | `rq` RREQ and `rp` RREP arrays ordered originated-and-enqueued / forwarded-and-enqueued / duplicate-suppressed / dropped. `dr` is malformed controls / hop-limit drops (including data) / rejected loop or return path. Overheard replies addressed elsewhere are excluded, not counted as errors. Radio CRC failures occur before this layer. |
 | 3 | `tx` accepted radio starts / physical TX_DONE IRQs / failed radio starts / busy deferrals / physical TX timeouts. `app` originated application enqueues / relay enqueues / suppressed data duplicates. `sg` last signal snapshot observed / included / seconds since serialization, or null before one exists. `ne` direct-peer capacity evictions. |
+| 4 | `drops` for bird detection, acoustic metric, Teensy health and sleep status. |
+| 5 | `drops` for external battery, GPS, health and signal. |
+| 6 | `drops` for boot, T-Beam status, Teensy status and SHT40. |
+
+Each row in `drops` is `[topic, local, relay]`. For example, `[26,0,2]`
+means two rejected relay enqueues and no local rejections for bird detection.
+These count admission attempts. Multiple copies of the same event may be
+rejected or a later copy may succeed. Other topics remain available through
+`txQueueDrops(topic)`. The aggregate `queueDrops` also includes control and RX.
+
+When a Mama or Papa cannot enqueue ordinary forwarded data, it leaves that
+message ID eligible for a later copy. Successful admission still suppresses
+duplicates. No retry is scheduled. Locally handled commands keep their
+existing behavior.
 
 Missing pages or null snapshots are unavailable evidence, never healthy zeroes.
 Pages are individually bounded; do not merge values from different epochs.

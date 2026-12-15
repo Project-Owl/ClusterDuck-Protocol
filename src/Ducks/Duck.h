@@ -274,10 +274,17 @@ class Duck {
           signal.add(uint32_t(millis() - (*router.signalSnapshot)[2]) / 1000);
         } else doc["sg"] = nullptr;
         doc["ne"] = router.neighborEvictions;
-      } else if (page == 4) {
+      } else if (page >= firstDropPage && page <= lastDropPage) {
+        // Four rows fit the radio limit even at maximum counter width.
+        static constexpr uint8_t groups[][4] = {
+          {topics::birddetection, topics::acousticmetric, topics::teensyhealth, topics::sleepstatus},
+          {topics::externalbattery, topics::gps, topics::health, topics::sig},
+          {topics::boot, topics::tbeamstatus, topics::teensystatus, topics::sht40}
+        };
+        static_assert(sizeof(groups) / sizeof(groups[0]) == lastDropPage - firstDropPage + 1,
+                      "Update the diagnostic page range");
         auto drops = doc["drops"].to<JsonArray>();
-        for (auto topic : {topics::birddetection, topics::acousticmetric,
-                           topics::teensyhealth, topics::sleepstatus}) {
+        for (auto topic : groups[page - firstDropPage]) {
           const auto counts = txQueueDrops(topic);
           auto entry = drops.add<JsonArray>();
           entry.add(uint8_t(topic));
@@ -620,6 +627,7 @@ class Duck {
     uint32_t radioStarted = 0, radioFailed = 0, radioBusy = 0;
     uint32_t controlMalformed = 0, hopDropped = 0, controlLoopDropped = 0;
     uint32_t discoveryAttempts = 0;
+    static constexpr uint8_t firstDropPage = 4, lastDropPage = 6;
     uint8_t discoveryReason = 0, diagnosticPage = 0;
     // originated/enqueued, forwarded/enqueued, duplicate suppressed, dropped.
     std::array<uint32_t, 4> requestStats{}, responseStats{};
@@ -721,10 +729,16 @@ class Duck {
       if (duck->getType() == DuckType::DETECTOR) return false;
       const std::string detail = duck->routingDiagnostics(duck->diagnosticPage);
       loginfo_ln("[CDP_DIAG] health_detail=%s", detail.c_str());
+      // A four-hour interval can push page 4 past the daily sleep boundary.
+      // Report all topic counts locally at every tick, including zeroes.
+      for (uint8_t page = firstDropPage; page <= lastDropPage; ++page) {
+        const std::string drops = duck->routingDiagnostics(page);
+        loginfo_ln("[CDP_DIAG] health_detail=%s", drops.c_str());
+      }
       const std::string message = duck->healthMessage();
       if (duck->reportHealth(message) == DUCK_ERR_NONE) {
         ++duck->counter;
-        duck->diagnosticPage = (duck->diagnosticPage + 1) % 5;
+        duck->diagnosticPage = (duck->diagnosticPage + 1) % firstDropPage;
       }
       // Retry the early topology snapshot until a report with route data is
       // enqueued. Use the signal phase so it does not coincide with health.

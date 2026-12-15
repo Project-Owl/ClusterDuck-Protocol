@@ -71,18 +71,20 @@ private:
     
     if (recvDataCallback) recvDataCallback(rxPacket);
 
-    //Check if Duck is desitination for this packet before relaying
+    int result = DUCK_ERR_NONE;
     if (duckutils::isEqual(BROADCAST_DUID, rxPacket.dduid)) {
-        ifBroadcast(rxPacket);
+        result = ifBroadcast(rxPacket);
     } else if(duckutils::isEqual(this->duid, rxPacket.dduid) || duckutils::isEqual(rxPacket.dduid, PAPADUCK_DUID)) { //Target device check
         ifNotBroadcast(rxPacket);
     } else { //If it's meant for a specific target but not this one
-        ifNotBroadcast(rxPacket, true);
+        result = ifNotBroadcast(rxPacket, true);
     }
+    // A later copy can still be relayed once the data queue drains.
+    if (result == DUCK_ERR_QUEUE_FULL) return;
     this->router.getFilter().bloom_add(rxPacket.muid.data(), MUID_LENGTH);
   } 
 
-  void ifBroadcast(CdpPacket rxPacket) { 
+  int ifBroadcast(CdpPacket rxPacket) {
     int err;
     switch(rxPacket.topic) {
         case reservedTopic::ping:
@@ -113,10 +115,12 @@ private:
             } else {
                 loginfo_ln("handleReceivedPacket: packet RELAY DONE");
             }
+            return err;
     }
+    return DUCK_ERR_NONE;
 }
 
-void ifNotBroadcast(CdpPacket rxPacket, bool relay = false) {
+int ifNotBroadcast(CdpPacket rxPacket, bool relay = false) {
     int err;
     switch(rxPacket.topic) {
         case reservedTopic::ping:
@@ -141,12 +145,10 @@ void ifNotBroadcast(CdpPacket rxPacket, bool relay = false) {
         //     }
         //     break;
         default:
-          if(relay){
-            this->forwardPacket(rxPacket);
-          }               
+            if (relay) return this->forwardPacket(rxPacket);
     }
-  }
-
+    return DUCK_ERR_NONE;
+}
 };
 
 #endif
