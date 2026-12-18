@@ -21,6 +21,7 @@
 #include <ESP32Time.h>
 #include <esp_system.h>
 #include <algorithm>
+#include <array>
 
 //templated class to require some radio capability
 template <typename WifiCapability = DuckWifiNone, typename RadioType = DuckLoRa>
@@ -66,6 +67,13 @@ class Duck {
       duckTimer.tick();
     }
 
+    // Call run() while waiting, with a deadline, before entering deep sleep.
+    // The radio may receive a new packet after this snapshot.
+    bool txIdle() const {
+      return rxQueue.size() == 0 && txQueue.size() == 0 && reqQueue.size() == 0 &&
+             !duckRadio.isBusy();
+    }
+
     int setupWithDefaults() {
       this->setupSerial(115200);
       if (!eeprom_preferences.begin("duck")) {
@@ -103,10 +111,13 @@ class Duck {
       if (err != DUCK_ERR_NONE) {
         logerr_ln("ERROR setupWithDefaults rc = %d",err); 
       } else{
-        duckTimer.every(HEALTH_INTERVAL, sendHealth, this);
-        duckTimer.every(SIGNAL_INTERVAL, sendSignalData, this);
+        const uint32_t telemetryOffset = telemetryOffsetMs();
+        duckTimer.in(CDPCFG_DIAGNOSTIC_INTERVAL_MS + telemetryOffset, startHealthReports, this);
+        if (getType() != DuckType::PAPA && getType() != DuckType::DETECTOR) {
+          duckTimer.in(SIGNAL_INTERVAL + TELEMETRY_OFFSET_WINDOW_MS + telemetryOffset,
+                       startSignalReports, this);
+        }
         duckTimer.every(CDPCFG_ROUTE_KEEPALIVE_MS, sendRouteKeepalive, this);
-        duckTimer.every(CDPCFG_DIAGNOSTIC_INTERVAL_MS, sendRoutingDiagnostics, this);
         meshReady = true;
         setupAt = millis();
         bootEpoch = esp_random();
@@ -114,6 +125,9 @@ class Duck {
         initialDiscoveryPending = getType() != DuckType::PAPA && getType() != DuckType::DETECTOR;
         router.setNetworkState(NetworkState::PUBLIC);
         loginfo_ln("[ROUTE] open mesh ready; protocol=2 epoch=%lu", (unsigned long)bootEpoch);
+        loginfo_ln("[CDP_DIAG] data TX slots=%u reserve=%u attemptMs=%lu",
+          unsigned(CDPCFG_DATA_TX_QUEUE_SIZE), unsigned(CDPCFG_PRIORITY_TX_RESERVE),
+          (unsigned long)CDPCFG_MAX_PACKET_SEND_RATE);
       }
       return err;
     }
@@ -142,7 +156,7 @@ class Duck {
       if (!meshReady) return DUCK_ERR_NOT_SUPPORTED;
       CdpPacket packet(targetDevice, topic, std::vector<uint8_t>(data, data + length), duid, getType());
       router.getFilter().assignUniqueMessageId(packet);
-      if (!txQueue.enqueue(packet)) return DUCK_ERR_QUEUE_FULL;
+      if (!enqueueData(packet, false)) return DUCK_ERR_QUEUE_FULL;
       ++appAccepted;
       loginfo_ln("[CDP_DIAG] ACCEPT src=%s mid=%s topic=%u bytes=%u stage=queued",
         duckutils::duidToString(duid).c_str(), duckutils::arrayToHexString(packet.muid).c_str(),
@@ -205,6 +219,26 @@ class Duck {
       return result;
     }
 
+    struct TxQueueDrops {
+      uint32_t local = 0;
+      uint32_t relay = 0;
+    };
+
+    // Data admission failures, counted separately from radio TX outcomes.
+    TxQueueDrops txQueueDrops(uint8_t topic) const { return dataDropsByTopic[topic]; }
+
+    // Current data backlog and cumulative admission failures by reason.
+    struct TxQueueStats {
+      size_t depth, peak, priority;
+      uint32_t oldestMs;
+      TxQueueDrops full, reserved;
+    };
+
+    TxQueueStats txQueueStats() const {
+      return {txQueue.size(), txQueue.highWater, txQueue.priorityDepth(),
+              txQueue.oldestAgeMs(uint32_t(millis())), fullDrops, reservedDrops};
+    }
+
     // Versioned, independently bounded health pages. All counters reset at boot;
     // b identifies that epoch, u is uptime in seconds. null means unavailable.
     // Detailed pages remain available locally; ordinary radio health uses v4.
@@ -252,6 +286,35 @@ class Duck {
           signal.add(uint32_t(millis() - (*router.signalSnapshot)[2]) / 1000);
         } else doc["sg"] = nullptr;
         doc["ne"] = router.neighborEvictions;
+      } else if (page == dataQueuePage) {
+        const auto stats = txQueueStats();
+        doc["capacity"] = CDPCFG_DATA_TX_QUEUE_SIZE;
+        doc["reserve"] = CDPCFG_PRIORITY_TX_RESERVE;
+        doc["depth"] = stats.depth;
+        doc["peak"] = stats.peak;
+        doc["priority"] = stats.priority;
+        doc["oldestMs"] = stats.oldestMs;
+        auto full = doc["full"].to<JsonArray>();
+        full.add(stats.full.local); full.add(stats.full.relay);
+        auto reserved = doc["reserved"].to<JsonArray>();
+        reserved.add(stats.reserved.local); reserved.add(stats.reserved.relay);
+      } else if (page >= firstDropPage && page <= lastDropPage) {
+        // Four rows fit the radio limit even at maximum counter width.
+        static constexpr uint8_t groups[][4] = {
+          {topics::birddetection, topics::acousticmetric, topics::teensyhealth, topics::sleepstatus},
+          {topics::externalbattery, topics::gps, topics::health, topics::sig},
+          {topics::boot, topics::tbeamstatus, topics::teensystatus, topics::sht40}
+        };
+        static_assert(sizeof(groups) / sizeof(groups[0]) == lastDropPage - firstDropPage + 1,
+                      "Update the diagnostic page range");
+        auto drops = doc["drops"].to<JsonArray>();
+        for (auto topic : groups[page - firstDropPage]) {
+          const auto counts = txQueueDrops(topic);
+          auto entry = drops.add<JsonArray>();
+          entry.add(uint8_t(topic));
+          entry.add(counts.local);
+          entry.add(counts.relay);
+        }
       }
       std::string result;
       serializeJson(doc, result);
@@ -303,6 +366,14 @@ class Duck {
      */ 
     virtual void handleReceivedPacket(CdpPacket packet) = 0;
 
+    /**
+     * Report this duck's own health. Ordinary ducks send to Papa over LoRa;
+     * Papa overrides this to deliver directly to its cloud application.
+     */
+    virtual int reportHealth(const std::string& message) {
+      return sendData(topics::health, message);
+    }
+
     int broadcastPacket(CdpPacket& packet){
       if (packet.hopCount >= MAX_HOPS) { ++hopDropped; return DUCKPACKET_ERR_MAX_HOPS; }
       if (router.getFilter().bloom_check(packet.muid.data(), MUID_LENGTH)) {
@@ -311,7 +382,7 @@ class Duck {
       }
       CdpPacket relay = packet;
       ++relay.hopCount;
-      if (!txQueue.enqueue(relay)) return DUCK_ERR_QUEUE_FULL;
+      if (!enqueueData(relay, true)) return DUCK_ERR_QUEUE_FULL;
       router.getFilter().bloom_add(packet.muid.data(), MUID_LENGTH);
       ++dataForwarded;
       return DUCK_ERR_NONE;
@@ -413,7 +484,7 @@ class Duck {
      */
     static bool sendHealth(void* p){
       Duck* duck = static_cast<Duck*>(p);
-      const int err = duck->sendData(topics::health, duck->healthMessage());
+      const int err = duck->reportHealth(duck->healthMessage());
       if (err == DUCK_ERR_NONE) ++duck->counter;
       loginfo_ln("[DUCK] health enqueue rc=%d", err);
       return true;
@@ -568,7 +639,9 @@ class Duck {
     Duck(Duck const&) = delete;
     Duck& operator=(Duck const&) = delete;
     SizedQueue rxQueue;
-    SizedQueue txQueue;
+    SizedQueue txQueue{CDPCFG_DATA_TX_QUEUE_SIZE, CDPCFG_PRIORITY_TX_RESERVE};
+    std::array<TxQueueDrops, 256> dataDropsByTopic{};
+    TxQueueDrops fullDrops{}, reservedDrops{};
     SizedQueue reqQueue;
 
     bool meshReady = false, initialDiscoveryPending = false, hasRequestedRoute = false;
@@ -579,6 +652,7 @@ class Duck {
     uint32_t radioStarted = 0, radioFailed = 0, radioBusy = 0;
     uint32_t controlMalformed = 0, hopDropped = 0, controlLoopDropped = 0;
     uint32_t discoveryAttempts = 0;
+    static constexpr uint8_t firstDropPage = 4, lastDropPage = 6, dataQueuePage = 7;
     uint8_t discoveryReason = 0, diagnosticPage = 0;
     // originated/enqueued, forwarded/enqueued, duplicate suppressed, dropped.
     std::array<uint32_t, 4> requestStats{}, responseStats{};
@@ -599,6 +673,28 @@ class Duck {
     void rememberControl(const CdpPacket& packet) {
       controlHistory[historyIndex] = {packet.sduid, packet.muid, packet.topic, uint32_t(millis()), true};
       historyIndex = (historyIndex + 1) % controlHistory.size();
+    }
+
+    bool enqueueData(const CdpPacket& packet, bool relayed) {
+      const auto topic = packet.topic;
+      const bool priority = topic == topics::acousticmetric || topic == topics::teensyhealth ||
+                            topic == topics::sleepstatus;
+      const auto result = txQueue.tryEnqueue(packet, priority);
+      if (result == SizedQueue::Admission::Accepted) return true;
+
+      const bool full = result == SizedQueue::Admission::Full;
+      auto& reason = full ? fullDrops : reservedDrops;
+      ++(relayed ? reason.relay : reason.local);
+
+      auto& drops = dataDropsByTopic[topic];
+      auto& count = relayed ? drops.relay : drops.local;
+      ++count;
+      loginfo_ln("[CDP_DIAG] DROP src=%s mid=%s topic=%u relay=%u count=%lu stage=queue reason=%s depth=%u capacity=%u oldestMs=%lu",
+        duckutils::duidToString(packet.sduid).c_str(),
+        duckutils::arrayToHexString(packet.muid).c_str(), unsigned(topic), unsigned(relayed),
+        (unsigned long)count, full ? "full" : "reserved", unsigned(txQueue.size()),
+        unsigned(CDPCFG_DATA_TX_QUEUE_SIZE), (unsigned long)txQueue.oldestAgeMs(uint32_t(millis())));
+      return false;
     }
 
     int enqueueControl(CdpPacket& packet, bool forwarded) {
@@ -629,20 +725,56 @@ class Duck {
       }
     }
 
+    uint32_t telemetryOffsetMs() const {
+      uint32_t hash = 2166136261U;
+      for (uint8_t byte : duid) {
+        hash ^= byte;
+        hash *= 16777619U;
+      }
+      return (hash ^ (hash >> 16)) % TELEMETRY_OFFSET_WINDOW_MS;
+    }
+
+    static bool startHealthReports(void* p) {
+      Duck* duck = static_cast<Duck*>(p);
+      const auto send = duck->getType() == DuckType::DETECTOR ? sendHealth : sendRoutingDiagnostics;
+      duck->duckTimer.every(CDPCFG_DIAGNOSTIC_INTERVAL_MS, send, p);
+      send(p);
+      return false;
+    }
+
+    static bool startSignalReports(void* p) {
+      Duck* duck = static_cast<Duck*>(p);
+      duck->duckTimer.every(SIGNAL_INTERVAL, sendSignalData, p);
+      sendSignalData(p);
+      return false;
+    }
+
+    static bool sendInitialSignal(void* p) {
+      Duck* duck = static_cast<Duck*>(p);
+      if (!duck->initialSignalSent) sendSignalData(p);
+      return false;
+    }
+
     static bool sendRoutingDiagnostics(void* p) {
       Duck* duck = static_cast<Duck*>(p);
       if (duck->getType() == DuckType::DETECTOR) return false;
       const std::string detail = duck->routingDiagnostics(duck->diagnosticPage);
       loginfo_ln("[CDP_DIAG] health_detail=%s", detail.c_str());
-      const std::string message = duck->healthMessage();
-      if (duck->sendData(topics::health, message) == DUCK_ERR_NONE) {
-        ++duck->counter;
-        duck->diagnosticPage = (duck->diagnosticPage + 1) % 4;
+      // A four-hour interval can push page 4 past the daily sleep boundary.
+      // Report all topic counts locally at every tick, including zeroes.
+      for (uint8_t page = firstDropPage; page <= dataQueuePage; ++page) {
+        const std::string drops = duck->routingDiagnostics(page);
+        loginfo_ln("[CDP_DIAG] health_detail=%s", drops.c_str());
       }
-      // One early topology snapshot makes a new installation observable without
-      // waiting for the regular signal-health timer.
-      if (!duck->initialSignalSent && duck->getType() != DuckType::PAPA && duck->getType() != DuckType::DETECTOR)
-        sendSignalData(duck);
+      const std::string message = duck->healthMessage();
+      if (duck->reportHealth(message) == DUCK_ERR_NONE) {
+        ++duck->counter;
+        duck->diagnosticPage = (duck->diagnosticPage + 1) % firstDropPage;
+      }
+      // Retry the early topology snapshot until a report with route data is
+      // enqueued. Use the signal phase so it does not coincide with health.
+      if (!duck->initialSignalSent && duck->getType() != DuckType::PAPA)
+        duck->duckTimer.in(TELEMETRY_OFFSET_WINDOW_MS, sendInitialSignal, duck);
       return true;
     }
 
@@ -732,8 +864,8 @@ class Duck {
     }
 
     //Telemetry
-    const int HEALTH_INTERVAL = (1000 * 60 * 60 * 2) + (1000 * 60 * 12) ; //2 Hours 12 Minutes
-    const int SIGNAL_INTERVAL = 30 * 60 * 1000; // 30 minutes
+    static constexpr uint32_t TELEMETRY_OFFSET_WINDOW_MS = 15000UL;
+    static constexpr uint32_t SIGNAL_INTERVAL = 75UL * 60UL * 1000UL;
     uint32_t counter = 1;
     Timer<10> duckTimer;
 
@@ -758,7 +890,7 @@ class Duck {
       router.getFilter().assignUniqueMessageId(packet);
       if (topic == reservedTopic::rreq || topic == reservedTopic::rrep)
         return enqueueControl(packet, false);
-      return txQueue.enqueue(packet) ? DUCK_ERR_NONE : DUCK_ERR_QUEUE_FULL;
+      return enqueueData(packet, false) ? DUCK_ERR_NONE : DUCK_ERR_QUEUE_FULL;
     }
 
     /**
