@@ -50,7 +50,15 @@
 /// Serial Console Baud Rate
 #define CDPCFG_SERIAL_BAUD 115200
 
-// Packet capacity per queue and minimum spacing between TX attempts (ms).
+// An explicit legacy limit still applies to every queue unless data TX
+// is overridden. Otherwise RX/control keep 10 slots and data TX gets 16.
+#ifndef CDPCFG_DATA_TX_QUEUE_SIZE
+#ifdef CDPCFG_MAX_QUEUE_SIZE
+#define CDPCFG_DATA_TX_QUEUE_SIZE CDPCFG_MAX_QUEUE_SIZE
+#else
+#define CDPCFG_DATA_TX_QUEUE_SIZE 16
+#endif
+#endif
 #ifndef CDPCFG_MAX_QUEUE_SIZE
 #define CDPCFG_MAX_QUEUE_SIZE 10
 #endif
@@ -63,7 +71,10 @@
 #ifndef CDPCFG_PRIORITY_TX_RESERVE
 #define CDPCFG_PRIORITY_TX_RESERVE 0
 #endif
-#if CDPCFG_MAX_QUEUE_SIZE < 1 || CDPCFG_PRIORITY_TX_RESERVE < 0 || CDPCFG_PRIORITY_TX_RESERVE >= CDPCFG_MAX_QUEUE_SIZE
+#if CDPCFG_MAX_QUEUE_SIZE < 1 || CDPCFG_DATA_TX_QUEUE_SIZE < 1
+#error "CDP queues need positive capacity"
+#endif
+#if CDPCFG_PRIORITY_TX_RESERVE < 0 || CDPCFG_PRIORITY_TX_RESERVE >= CDPCFG_DATA_TX_QUEUE_SIZE
 #error "CDP priority reserve must be smaller than the positive queue capacity"
 #endif
 
