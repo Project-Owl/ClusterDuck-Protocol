@@ -112,6 +112,8 @@ class DuckLoRa {
          * @return true if the flag is set, false otherwise.
          */
         static bool getReceiveFlag() { return receivedFlag; }
+        // Snapshot used by callers draining the queues before deep sleep.
+        bool isBusy() const { return transmitting || receivedFlag || interruptPending; }
         uint32_t getTxDoneCount() const { return txDoneCount; }
         uint32_t getTxTimeoutCount() const { return txTimeoutCount; }
 

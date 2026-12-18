@@ -39,6 +39,30 @@ public:
    return this->router.getFilter().bloom_check(muid.data(), MUID_LENGTH) == 0;
   }
 
+protected:
+  /**
+   * @brief Hand the PapaDuck's own health message to the receive callback.
+   *
+   * The PapaDuck is where health messages go, so sending its own over LoRa
+   * would only use airtime. The callback gets it as a packet from this duck to
+   * PAPADUCK_DUID with hop count 0, the same way it gets health from the mesh,
+   * so the application can publish it to the cloud.
+   * @returns DUCK_ERR_NONE if delivered, DUCK_ERR_NOT_SUPPORTED without a
+   * callback, DUCKPACKET_ERR_SIZE_INVALID for an empty or oversized message.
+   */
+  int reportHealth(const std::string& message) override {
+    if (!recvDataCallback) return DUCK_ERR_NOT_SUPPORTED;
+    CdpPacket packet(PAPADUCK_DUID, topics::health,
+      std::vector<uint8_t>(message.begin(), message.end()), this->duid, getType());
+    this->router.getFilter().assignUniqueMessageId(packet);
+    const int err = packet.prepareForSending();
+    if (err != DUCK_ERR_NONE) return err;
+    CdpPacket delivered(packet.asBytes());
+    delivered.timeReceived = millis();
+    recvDataCallback(delivered);
+    return DUCK_ERR_NONE;
+  }
+
 private:
   rxDoneCallback recvDataCallback = nullptr;
   
@@ -47,18 +71,20 @@ private:
     
     if (recvDataCallback) recvDataCallback(rxPacket);
 
-    //Check if Duck is desitination for this packet before relaying
+    int result = DUCK_ERR_NONE;
     if (duckutils::isEqual(BROADCAST_DUID, rxPacket.dduid)) {
-        ifBroadcast(rxPacket);
+        result = ifBroadcast(rxPacket);
     } else if(duckutils::isEqual(this->duid, rxPacket.dduid) || duckutils::isEqual(rxPacket.dduid, PAPADUCK_DUID)) { //Target device check
         ifNotBroadcast(rxPacket);
     } else { //If it's meant for a specific target but not this one
-        ifNotBroadcast(rxPacket, true);
+        result = ifNotBroadcast(rxPacket, true);
     }
+    // A later copy can still be relayed once the data queue drains.
+    if (result == DUCK_ERR_QUEUE_FULL) return;
     this->router.getFilter().bloom_add(rxPacket.muid.data(), MUID_LENGTH);
   } 
 
-  void ifBroadcast(CdpPacket rxPacket) { 
+  int ifBroadcast(CdpPacket rxPacket) {
     int err;
     switch(rxPacket.topic) {
         case reservedTopic::ping:
@@ -89,10 +115,12 @@ private:
             } else {
                 loginfo_ln("handleReceivedPacket: packet RELAY DONE");
             }
+            return err;
     }
+    return DUCK_ERR_NONE;
 }
 
-void ifNotBroadcast(CdpPacket rxPacket, bool relay = false) {
+int ifNotBroadcast(CdpPacket rxPacket, bool relay = false) {
     int err;
     switch(rxPacket.topic) {
         case reservedTopic::ping:
@@ -117,12 +145,10 @@ void ifNotBroadcast(CdpPacket rxPacket, bool relay = false) {
         //     }
         //     break;
         default:
-          if(relay){
-            this->forwardPacket(rxPacket);
-          }               
+            if (relay) return this->forwardPacket(rxPacket);
     }
-  }
-
+    return DUCK_ERR_NONE;
+}
 };
 
 #endif
