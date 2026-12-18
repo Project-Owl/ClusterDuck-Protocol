@@ -111,11 +111,33 @@ that a missing array means a zero counter. Signal-health payloads keep their
 existing separate schema. Already-flashed v2 firmware continues to emit v2;
 updating this source branch does not update devices pinned to an older commit.
 
+## Data transmit queue
+
+The default data queue holds 16 packets. RX and routing control each keep
+10 slots. Set `CDPCFG_DATA_TX_QUEUE_SIZE` to tune data alone. An existing
+explicit `CDPCFG_MAX_QUEUE_SIZE` still sets all three unless overridden for
+data. Set build flags consistently for all translation units.
+
+With Phoenix's two reserved slots, ordinary traffic can occupy at most 14
+slots. Acoustic metrics, Teensy health and sleep status can use all 16.
+Each class remains FIFO. A full queue rejects either class. When only
+reserved space remains, ordinary traffic is rejected with space still free.
+Both cases return `DUCK_ERR_QUEUE_FULL` to existing senders. A serial
+`[CDP_DIAG] DROP` line distinguishes `reason=full` from `reason=reserved`
+and includes current depth, capacity and oldest queued age. Other send
+errors such as invalid length do not increment these counters.
+
+The queue grows on demand. Allow for six more packet objects and their
+payloads at saturation, plus a 32-bit timestamp per queued entry. Enlarging
+a queue can extend latency. It does not change attempt pacing, priority
+policy, sleep deadlines or routing. Check heap and end-of-day draining on
+the target hardware.
+
 ## Detailed serial diagnostics v2
 
 Full diagnostic counters remain available through `routingDiagnostics(page)`.
-Each health tick logs one rotating page (0–3) and all three topic drop pages
-(4–6) locally as `[CDP_DIAG] health_detail={...}`. A successful health
+Each routing health tick logs one rotating page (0–3), three topic drop pages
+(4–6) and data queue page 7 locally as `[CDP_DIAG] health_detail={...}`. A successful health
 enqueue advances the rotation. Logging the drop pages every time makes them
 available before daily sleep even with a four-hour interval. The radio still
 carries only the v4 summary.
@@ -137,6 +159,12 @@ wraps after approximately 49.7 days). Compare by node + epoch, never across boot
 | 4 | `drops` for bird detection, acoustic metric, Teensy health and sleep status. |
 | 5 | `drops` for external battery, GPS, health and signal. |
 | 6 | `drops` for boot, T-Beam status, Teensy status and SHT40. |
+| 7 | Data TX capacity, configured reserve, current depth, peak depth, queued priority count, oldest waiting age in milliseconds, and `full` and `reserved` rejection pairs ordered local / relay. |
+
+Read `txQueueStats()` for the same live counters or call `routingDiagnostics(7)`
+for JSON. `oldestMs` covers both FIFO classes, excludes in-flight TX and is
+zero for an empty queue. Ages use unsigned millisecond subtraction across
+timer rollover. Peak and rejection counts are cumulative since boot.
 
 Each row in `drops` is `[topic, local, relay]`. For example, `[26,0,2]`
 means two rejected relay enqueues and no local rejections for bird detection.

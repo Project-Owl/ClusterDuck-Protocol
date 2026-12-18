@@ -126,7 +126,7 @@ class Duck {
         router.setNetworkState(NetworkState::PUBLIC);
         loginfo_ln("[ROUTE] open mesh ready; protocol=2 epoch=%lu", (unsigned long)bootEpoch);
         loginfo_ln("[CDP_DIAG] data TX slots=%u reserve=%u attemptMs=%lu",
-          unsigned(CDPCFG_MAX_QUEUE_SIZE), unsigned(CDPCFG_PRIORITY_TX_RESERVE),
+          unsigned(CDPCFG_DATA_TX_QUEUE_SIZE), unsigned(CDPCFG_PRIORITY_TX_RESERVE),
           (unsigned long)CDPCFG_MAX_PACKET_SEND_RATE);
       }
       return err;
@@ -227,6 +227,18 @@ class Duck {
     // Data admission failures, counted separately from radio TX outcomes.
     TxQueueDrops txQueueDrops(uint8_t topic) const { return dataDropsByTopic[topic]; }
 
+    // Current data backlog and cumulative admission failures by reason.
+    struct TxQueueStats {
+      size_t depth, peak, priority;
+      uint32_t oldestMs;
+      TxQueueDrops full, reserved;
+    };
+
+    TxQueueStats txQueueStats() const {
+      return {txQueue.size(), txQueue.highWater, txQueue.priorityDepth(),
+              txQueue.oldestAgeMs(uint32_t(millis())), fullDrops, reservedDrops};
+    }
+
     // Versioned, independently bounded health pages. All counters reset at boot;
     // b identifies that epoch, u is uptime in seconds. null means unavailable.
     // Detailed pages remain available locally; ordinary radio health uses v4.
@@ -274,6 +286,18 @@ class Duck {
           signal.add(uint32_t(millis() - (*router.signalSnapshot)[2]) / 1000);
         } else doc["sg"] = nullptr;
         doc["ne"] = router.neighborEvictions;
+      } else if (page == dataQueuePage) {
+        const auto stats = txQueueStats();
+        doc["capacity"] = CDPCFG_DATA_TX_QUEUE_SIZE;
+        doc["reserve"] = CDPCFG_PRIORITY_TX_RESERVE;
+        doc["depth"] = stats.depth;
+        doc["peak"] = stats.peak;
+        doc["priority"] = stats.priority;
+        doc["oldestMs"] = stats.oldestMs;
+        auto full = doc["full"].to<JsonArray>();
+        full.add(stats.full.local); full.add(stats.full.relay);
+        auto reserved = doc["reserved"].to<JsonArray>();
+        reserved.add(stats.reserved.local); reserved.add(stats.reserved.relay);
       } else if (page >= firstDropPage && page <= lastDropPage) {
         // Four rows fit the radio limit even at maximum counter width.
         static constexpr uint8_t groups[][4] = {
@@ -615,8 +639,9 @@ class Duck {
     Duck(Duck const&) = delete;
     Duck& operator=(Duck const&) = delete;
     SizedQueue rxQueue;
-    SizedQueue txQueue{CDPCFG_MAX_QUEUE_SIZE, CDPCFG_PRIORITY_TX_RESERVE};
+    SizedQueue txQueue{CDPCFG_DATA_TX_QUEUE_SIZE, CDPCFG_PRIORITY_TX_RESERVE};
     std::array<TxQueueDrops, 256> dataDropsByTopic{};
+    TxQueueDrops fullDrops{}, reservedDrops{};
     SizedQueue reqQueue;
 
     bool meshReady = false, initialDiscoveryPending = false, hasRequestedRoute = false;
@@ -627,7 +652,7 @@ class Duck {
     uint32_t radioStarted = 0, radioFailed = 0, radioBusy = 0;
     uint32_t controlMalformed = 0, hopDropped = 0, controlLoopDropped = 0;
     uint32_t discoveryAttempts = 0;
-    static constexpr uint8_t firstDropPage = 4, lastDropPage = 6;
+    static constexpr uint8_t firstDropPage = 4, lastDropPage = 6, dataQueuePage = 7;
     uint8_t discoveryReason = 0, diagnosticPage = 0;
     // originated/enqueued, forwarded/enqueued, duplicate suppressed, dropped.
     std::array<uint32_t, 4> requestStats{}, responseStats{};
@@ -654,15 +679,21 @@ class Duck {
       const auto topic = packet.topic;
       const bool priority = topic == topics::acousticmetric || topic == topics::teensyhealth ||
                             topic == topics::sleepstatus;
-      if (txQueue.enqueue(packet, priority)) return true;
+      const auto result = txQueue.tryEnqueue(packet, priority);
+      if (result == SizedQueue::Admission::Accepted) return true;
+
+      const bool full = result == SizedQueue::Admission::Full;
+      auto& reason = full ? fullDrops : reservedDrops;
+      ++(relayed ? reason.relay : reason.local);
 
       auto& drops = dataDropsByTopic[topic];
       auto& count = relayed ? drops.relay : drops.local;
       ++count;
-      loginfo_ln("[CDP_DIAG] DROP src=%s mid=%s topic=%u relay=%u count=%lu stage=queue",
+      loginfo_ln("[CDP_DIAG] DROP src=%s mid=%s topic=%u relay=%u count=%lu stage=queue reason=%s depth=%u capacity=%u oldestMs=%lu",
         duckutils::duidToString(packet.sduid).c_str(),
         duckutils::arrayToHexString(packet.muid).c_str(), unsigned(topic), unsigned(relayed),
-        (unsigned long)count);
+        (unsigned long)count, full ? "full" : "reserved", unsigned(txQueue.size()),
+        unsigned(CDPCFG_DATA_TX_QUEUE_SIZE), (unsigned long)txQueue.oldestAgeMs(uint32_t(millis())));
       return false;
     }
 
@@ -731,7 +762,7 @@ class Duck {
       loginfo_ln("[CDP_DIAG] health_detail=%s", detail.c_str());
       // A four-hour interval can push page 4 past the daily sleep boundary.
       // Report all topic counts locally at every tick, including zeroes.
-      for (uint8_t page = firstDropPage; page <= lastDropPage; ++page) {
+      for (uint8_t page = firstDropPage; page <= dataQueuePage; ++page) {
         const std::string drops = duck->routingDiagnostics(page);
         loginfo_ln("[CDP_DIAG] health_detail=%s", drops.c_str());
       }
