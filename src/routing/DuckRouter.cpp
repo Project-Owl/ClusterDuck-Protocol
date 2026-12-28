@@ -8,10 +8,12 @@ void DuckRouter::insertIntoRoutingTable(Duid deviceID, Duid nextHop, SignalScore
     if (!std::isfinite(signal.rssi) || !std::isfinite(signal.snr) || !std::isfinite(signal.signalScore)) return;
     Neighbor entry(deviceID, nextHop, signal, heardAt);
     const auto key = duckutils::duidToString(deviceID);
-    auto& candidates = routingTable[key];
-    // Replace only this next hop, even within the same millisecond.
-    candidates.remove_if([&](const Neighbor& n) { return n.getNextHop() == nextHop; });
-    candidates.push_back(entry);
+    if (!CDPCFG_PASSIVE_MESH) {
+        auto& candidates = routingTable[key];
+        // Replace only this next hop, even within the same millisecond.
+        candidates.remove_if([&](const Neighbor& n) { return n.getNextHop() == nextHop; });
+        candidates.push_back(entry);
+    }
     if (deviceID == nextHop && deviceID != PAPADUCK_DUID && deviceID != BROADCAST_DUID)
         directNeighbors.insert_or_assign(key, entry);
     cullRoutingTable();
@@ -39,8 +41,9 @@ void DuckRouter::cullRoutingTable(size_t maxSize) {
         if (candidates.empty()) it = routingTable.erase(it);
         else ++it;
     }
+    const uint32_t signalWindow = CDPCFG_PASSIVE_MESH ? CDPCFG_PASSIVE_SIGNAL_WINDOW_MS : ROUTE_TTL;
     for (auto it = directNeighbors.begin(); it != directNeighbors.end();) {
-        if (uint32_t(now - it->second.getLastSeen()) >= ROUTE_TTL) it = directNeighbors.erase(it);
+        if (uint32_t(now - it->second.getLastSeen()) >= signalWindow) it = directNeighbors.erase(it);
         else ++it;
     }
     while (directNeighbors.size() > CDPCFG_MAX_DIRECT_NEIGHBORS) {
