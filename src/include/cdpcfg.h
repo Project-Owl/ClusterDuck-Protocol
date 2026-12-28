@@ -85,6 +85,15 @@
 #define CDPCFG_DIAGNOSTIC_INTERVAL_MS (30UL * 60UL * 1000UL)
 #endif
 
+// Opt in across the whole build. Flood application data without route discovery.
+// Keep signal observations for one 75-minute report interval plus 15 min slack.
+#ifndef CDPCFG_PASSIVE_MESH
+#define CDPCFG_PASSIVE_MESH 0
+#endif
+#ifndef CDPCFG_PASSIVE_SIGNAL_WINDOW_MS
+#define CDPCFG_PASSIVE_SIGNAL_WINDOW_MS (90UL * 60UL * 1000UL)
+#endif
+
 // How long a routing table entry stays valid without being refreshed.
 // Entries are refreshed when a packet is heard directly from that node
 // (hop count 0) and by the periodic route keepalive below, so this must stay

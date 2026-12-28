@@ -117,13 +117,16 @@ class Duck {
           duckTimer.in(SIGNAL_INTERVAL + TELEMETRY_OFFSET_WINDOW_MS + telemetryOffset,
                        startSignalReports, this);
         }
-        duckTimer.every(CDPCFG_ROUTE_KEEPALIVE_MS, sendRouteKeepalive, this);
-        meshReady = true;
-        setupAt = millis();
         bootEpoch = esp_random();
-        initialDiscoveryDelay = 2000UL + esp_random() % 4000UL;
-        initialDiscoveryPending = getType() != DuckType::PAPA && getType() != DuckType::DETECTOR;
+        if (!CDPCFG_PASSIVE_MESH) {
+          duckTimer.every(CDPCFG_ROUTE_KEEPALIVE_MS, sendRouteKeepalive, this);
+          setupAt = millis();
+          initialDiscoveryDelay = 2000UL + esp_random() % 4000UL;
+          initialDiscoveryPending = getType() != DuckType::PAPA && getType() != DuckType::DETECTOR;
+        }
+        meshReady = true;
         router.setNetworkState(NetworkState::PUBLIC);
+        if (CDPCFG_PASSIVE_MESH) loginfo_ln("[ROUTE] passive mesh; discovery disabled");
         loginfo_ln("[ROUTE] open mesh ready; protocol=2 epoch=%lu", (unsigned long)bootEpoch);
         loginfo_ln("[CDP_DIAG] data TX slots=%u reserve=%u attemptMs=%lu",
           unsigned(CDPCFG_DATA_TX_QUEUE_SIZE), unsigned(CDPCFG_PRIORITY_TX_RESERVE),
@@ -163,7 +166,7 @@ class Duck {
         topic, (unsigned)packet.data.size());
       // Route discovery is advisory for this open mesh. Throttling it must never
       // suppress an application packet or pretend an enqueue succeeded.
-      if (targetDevice != BROADCAST_DUID && getType() != DuckType::PAPA &&
+      if (!CDPCFG_PASSIVE_MESH && targetDevice != BROADCAST_DUID && getType() != DuckType::PAPA &&
           !router.getBestNextHop(targetDevice) &&
           (!hasRequestedRoute || uint32_t(millis() - lastRreqTime) >= 30000UL))
         discover(targetDevice, 2); // missing destination
@@ -434,6 +437,8 @@ class Duck {
         return err;
       }
     
+      // Propagate invalid configuration and any other driver error, too.
+      if (err != DUCK_ERR_NONE) return err;
       loginfo_ln("setupRadio rc = %d",DUCK_ERR_NONE);
     
       return DUCK_ERR_NONE;
@@ -501,7 +506,7 @@ class Duck {
     void refreshNeighborRoute(const CdpPacket& packet) {
       if (packet.hopCount != 0 || !packet.receivedSignal) return;
       router.insertIntoRoutingTable(packet.sduid, packet.sduid, *packet.receivedSignal, packet.timeReceived);
-      if (packet.duckType == DuckType::PAPA)
+      if (!CDPCFG_PASSIVE_MESH && packet.duckType == DuckType::PAPA)
         router.insertIntoRoutingTable(PAPADUCK_DUID, packet.sduid, *packet.receivedSignal, packet.timeReceived);
     }
 
@@ -698,6 +703,7 @@ class Duck {
     }
 
     int enqueueControl(CdpPacket& packet, bool forwarded) {
+      if (CDPCFG_PASSIVE_MESH) return DUCK_ERR_NOT_SUPPORTED;
       auto& stats = packet.topic == reservedTopic::rreq ? requestStats : responseStats;
       if (packet.data.empty() || packet.data.size() > MAX_DATA_LENGTH) {
         ++stats[3]; return DUCKPACKET_ERR_SIZE_INVALID;
@@ -786,6 +792,8 @@ class Duck {
     bool handleRoutingPacket(CdpPacket packet) {
       if (getType() == DuckType::DETECTOR) return false;
       if (packet.topic != reservedTopic::rreq && packet.topic != reservedTopic::rrep) return false;
+      // Consume legacy control frames before parsing, learning, replying or calling the app.
+      if (CDPCFG_PASSIVE_MESH) return true;
       auto& stats = packet.topic == reservedTopic::rreq ? requestStats : responseStats;
       if (packet.hopCount > MAX_HOPS) { ++stats[3]; ++hopDropped; return true; }
       auto parsed = RouteJSON::fromPacketData(packet.data);

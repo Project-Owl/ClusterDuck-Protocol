@@ -223,3 +223,22 @@ The radio limit is 255 bytes total, so payloads are bounded to 228 bytes after
 the 27-byte header. The Teensy formatter uses the same bound and retries compact
 formatting while preserving all 23 features. A 229-byte body is rejected before
 radio submission; the previous 256-byte total could never fit the driver limit.
+
+## FIR-122 · Passive deployment mode
+
+Set `CDPCFG_PASSIVE_MESH=1` for the whole PlatformIO environment, including
+the CDP library. The default continues to run the discovery protocol above.
+In passive mode, successful radio setup alone enables data. No startup or
+periodic probes run and missing destinations do not trigger searches. Legacy
+RREQ/RREP frames are consumed locally without populating routes, answering,
+forwarding or invoking application callbacks. Explicit control sends fail
+with DUCK_ERR_NOT_SUPPORTED. Data flooding, duplicate filtering, pacing,
+priority and hop limits still apply. Route diagnostics can show no next hop
+even on a functioning mesh.
+
+The signal snapshot still lists up to six strongest direct transmitters
+from hop-zero data, including the Gateway's real ID on direct time broadcasts.
+An empty snapshot is valid. Observations expire after 90 minutes by default
+(`CDPCFG_PASSIVE_SIGNAL_WINDOW_MS`), covering one 75-minute reporting period
+with 15 minutes of slack. Expiry only removes stale observations. No probes
+are sent. A quiet or missed neighbour can disappear until heard again.
